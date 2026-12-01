@@ -185,7 +185,7 @@ handle(Data, State=#http_state{in=body_chunked, in_state=InState, buffer=Buffer,
 		streams=[#stream{ref=StreamRef, reply_to=ReplyTo}|_], connection=Conn},
 		CookieStore, EvHandler, EvHandlerState0) ->
 	Buffer2 = << Buffer/binary, Data/binary >>,
-	case cow_http_te:stream_chunked(Buffer2, InState) of
+	try cow_http_te:stream_chunked(Buffer2, InState) of
 		more ->
 			{{state, State#http_state{buffer=Buffer2}}, CookieStore, EvHandlerState0};
 		{more, Data2, InState2} ->
@@ -248,6 +248,11 @@ handle(Data, State=#http_state{in=body_chunked, in_state=InState, buffer=Buffer,
 				{no_trailers, close} ->
 					{[{state, end_stream(State1)}, close], CookieStore, EvHandlerState}
 			end
+	catch _:_ ->
+		Reason = {connection_error, protocol_error,
+			"The chunked transfer-encoding body is invalid."},
+		gun:reply(ReplyTo, {gun_error, self(), Reason}),
+		{{error, Reason}, CookieStore, EvHandlerState0}
 	end;
 handle(Data, State=#http_state{opts=Opts, in=body_trailer,
 		buffer=Buffer, connection=Conn,
@@ -255,22 +260,29 @@ handle(Data, State=#http_state{opts=Opts, in=body_trailer,
 		CookieStore, EvHandler, EvHandlerState0) ->
 	case match_header_section_end(Data, Buffer) of
 		match ->
-			{Trailers, Rest} = cow_http:parse_headers(<<Buffer/binary, Data/binary>>),
-			%% @todo We probably want to pass this to gun_content_handler?
-			RealStreamRef = stream_ref(State, StreamRef),
-			gun:reply(ReplyTo, {gun_trailers, self(), RealStreamRef, Trailers}),
-			ResponseEvent = #{
-				stream_ref => RealStreamRef,
-				reply_to => ReplyTo
-			},
-			EvHandlerState1 = EvHandler:response_trailers(ResponseEvent#{headers => Trailers}, EvHandlerState0),
-			EvHandlerState = EvHandler:response_end(ResponseEvent, EvHandlerState1),
-			case Conn of
-				keepalive ->
-					end_keepalive_stream(Rest, State#http_state{buffer= <<>>},
-						CookieStore, EvHandler, EvHandlerState);
-				close ->
-					{[{state, end_stream(State)}, close], CookieStore, EvHandlerState}
+			try cow_http:parse_headers(<<Buffer/binary, Data/binary>>) of
+				{Trailers, Rest} ->
+					%% @todo We probably want to pass this to gun_content_handler?
+					RealStreamRef = stream_ref(State, StreamRef),
+					gun:reply(ReplyTo, {gun_trailers, self(), RealStreamRef, Trailers}),
+					ResponseEvent = #{
+						stream_ref => RealStreamRef,
+						reply_to => ReplyTo
+					},
+					EvHandlerState1 = EvHandler:response_trailers(ResponseEvent#{headers => Trailers}, EvHandlerState0),
+					EvHandlerState = EvHandler:response_end(ResponseEvent, EvHandlerState1),
+					case Conn of
+						keepalive ->
+							end_keepalive_stream(Rest, State#http_state{buffer= <<>>},
+								CookieStore, EvHandler, EvHandlerState);
+						close ->
+							{[{state, end_stream(State)}, close], CookieStore, EvHandlerState}
+					end
+			catch _:_ ->
+				Reason = {connection_error, protocol_error,
+					"The response trailers are invalid."},
+				gun:reply(ReplyTo, {gun_error, self(), Reason}),
+				{{error, Reason}, CookieStore, EvHandlerState0}
 			end;
 		nomatch ->
 			MaxSize = maps:get(max_trailer_block_size, Opts, 10000),
@@ -342,28 +354,55 @@ match_header_section_end(Data, _) ->
 	end.
 
 handle_head(Data, State=#http_state{opts=Opts,
-		streams=[#stream{ref=StreamRef, reply_to=ReplyTo, authority=Authority, path=Path}|_]},
+		streams=[#stream{ref=StreamRef, reply_to=ReplyTo, method=Method,
+			authority=Authority, path=Path}|_]},
 		CookieStore0, EvHandler, EvHandlerState) ->
-	{Version, Status, _, Rest0} = cow_http:parse_status_line(Data),
-	{Headers, Rest} = cow_http:parse_headers(Rest0),
-	MaxHeaders = maps:get(max_headers, Opts, 100),
-	case length(Headers) > MaxHeaders of
-		true ->
-			Reason = {connection_error, limit_reached,
-				"The number of headers is larger than configuration allows. (RFC9110 5.4)"},
-			gun:reply(ReplyTo, {gun_error, self(), Reason}),
-			{{error, Reason}, CookieStore0, EvHandlerState};
-		false ->
-			CookieStore = gun_cookies:set_cookie_header(scheme(State),
-				Authority, Path, Status, Headers, CookieStore0, Opts),
-			case StreamRef of
-				{connect, _, _} when Status >= 200, Status < 300 ->
-					handle_connect(Rest, State, CookieStore, EvHandler, EvHandlerState, Status, Headers);
-				_ when Status >= 100, Status =< 199 ->
-					handle_inform(Rest, State, CookieStore, EvHandler, EvHandlerState, Version, Status, Headers);
-				_ ->
-					handle_response(Rest, State, CookieStore, EvHandler, EvHandlerState, Version, Status, Headers)
+	try cow_http:parse_status_line(Data) of
+		{Version, Status, _, Rest0} ->
+			try cow_http:parse_headers(Rest0) of
+				{Headers, Rest} ->
+					MaxHeaders = maps:get(max_headers, Opts, 100),
+					case length(Headers) > MaxHeaders of
+						true ->
+							Reason = {connection_error, limit_reached,
+								"The number of headers is larger than configuration allows. (RFC9110 5.4)"},
+							gun:reply(ReplyTo, {gun_error, self(), Reason}),
+							{{error, Reason}, CookieStore0, EvHandlerState};
+						false ->
+							case StreamRef of
+								{connect, _, _} when Status >= 200, Status < 300 ->
+									CookieStore = gun_cookies:set_cookie_header(scheme(State),
+										Authority, Path, Status, Headers, CookieStore0, Opts),
+									handle_connect(Rest, State, CookieStore, EvHandler, EvHandlerState, Status, Headers);
+								_ when Status >= 100, Status =< 199 ->
+									CookieStore = gun_cookies:set_cookie_header(scheme(State),
+										Authority, Path, Status, Headers, CookieStore0, Opts),
+									handle_inform(Rest, State, CookieStore, EvHandler, EvHandlerState, Version, Status, Headers);
+								_ ->
+									case response_io_from_headers(Method, Version, Status, Headers) of
+										{error, Human} ->
+											Reason = {connection_error, protocol_error, Human},
+											gun:reply(ReplyTo, {gun_error, self(), Reason}),
+											{{error, Reason}, CookieStore0, EvHandlerState};
+										In ->
+											CookieStore = gun_cookies:set_cookie_header(scheme(State),
+												Authority, Path, Status, Headers, CookieStore0, Opts),
+											handle_response1(Rest, State, CookieStore, EvHandler,
+												EvHandlerState, Version, Status, Headers, In)
+									end
+							end
+					end
+			catch _:_ ->
+				Reason = {connection_error, protocol_error,
+					"The response headers are invalid."},
+				gun:reply(ReplyTo, {gun_error, self(), Reason}),
+				{{error, Reason}, CookieStore0, EvHandlerState}
 			end
+	catch _:_ ->
+		Reason = {connection_error, protocol_error,
+			"The response status line is invalid."},
+		gun:reply(ReplyTo, {gun_error, self(), Reason}),
+		{{error, Reason}, CookieStore0, EvHandlerState}
 	end.
 
 %% We handle HTTP/1.0 responses to CONNECT requests the same as HTTP/1.1.
@@ -468,10 +507,9 @@ is_expected_upgrade_response(Headers, #stream{upgrade=Requested}) ->
 		false
 	end.
 
-handle_response(Rest, State=#http_state{version=ClientVersion, opts=Opts, connection=Conn,
-		streams=[Stream=#stream{ref=StreamRef, reply_to=ReplyTo, method=Method, is_alive=IsAlive}|Tail]},
-		CookieStore, EvHandler, EvHandlerState0, Version, Status, Headers) ->
-	In = response_io_from_headers(Method, Version, Status, Headers),
+handle_response1(Rest, State=#http_state{version=ClientVersion, opts=Opts, connection=Conn,
+		streams=[Stream=#stream{ref=StreamRef, reply_to=ReplyTo, is_alive=IsAlive}|Tail]},
+		CookieStore, EvHandler, EvHandlerState0, Version, Status, Headers, In) ->
 	IsFin = case In of head -> fin; _ -> nofin end,
 	RealStreamRef = stream_ref(State, StreamRef),
 	%% @todo Figure out whether the event should trigger if the stream was cancelled.
@@ -985,7 +1023,11 @@ conn_from_headers(Version, Headers) ->
 			keepalive;
 		{_, ConnHd0} ->
 			ConnHd = iolist_to_binary(ConnHd0),
-			conn_from_header(cow_http_hd:parse_connection(ConnHd))
+			try cow_http_hd:parse_connection(ConnHd) of
+				Conn -> conn_from_header(Conn)
+			catch _:_ ->
+				close
+			end
 	end.
 
 conn_from_header([]) -> close;
@@ -996,7 +1038,7 @@ conn_from_header([_|Tail]) -> conn_from_header(Tail).
 request_io_from_headers(Headers) ->
 	case lists:keyfind(<<"content-length">>, 1, Headers) of
 		{_, Length} ->
-			{body, cow_http_hd:parse_content_length(Length)};
+			{body, cow_http_hd:parse_content_length(iolist_to_binary(Length))};
 		_ ->
 			body_chunked
 	end.
@@ -1006,21 +1048,34 @@ response_io_from_headers(<<"HEAD">>, _, _, _) ->
 response_io_from_headers(_, _, Status, _) when (Status =:= 204) or (Status =:= 304) ->
 	head;
 response_io_from_headers(_, Version, _Status, Headers) ->
-	case lists:keyfind(<<"transfer-encoding">>, 1, Headers) of
-		{_, TE} when Version =:= 'HTTP/1.1' ->
-			case cow_http_hd:parse_transfer_encoding(TE) of
-				[<<"chunked">>] -> body_chunked;
-				[<<"identity">>] -> body_close
+	case [TE || {<<"transfer-encoding">>, TE} <- Headers] of
+		TEs = [_|_] when Version =:= 'HTTP/1.1' ->
+			try
+				case cow_http_hd:parse_transfer_encoding(iolist_to_binary(
+						lists:join(<<", ">>, TEs))) of
+					[<<"chunked">>] -> body_chunked;
+					[<<"identity">>] -> body_close
+				end
+			catch _:_ ->
+				{error, "The transfer-encoding header is invalid."}
 			end;
 		_ ->
-			case lists:keyfind(<<"content-length">>, 1, Headers) of
-				{_, <<"0">>} ->
-					head;
-				{_, Length} ->
-					{body, cow_http_hd:parse_content_length(Length)};
-				_ ->
-					body_close
-			end
+			response_io_from_content_length(Headers)
+	end.
+
+response_io_from_content_length(Headers) ->
+	case lists:usort([Value || {<<"content-length">>, Value} <- Headers]) of
+		[] ->
+			body_close;
+		[Value] ->
+			try cow_http_hd:parse_content_length(Value) of
+				0 -> head;
+				Len -> {body, Len}
+			catch _:_ ->
+				{error, "The content-length header is invalid."}
+			end;
+		_ ->
+			{error, "The content-length header is invalid."}
 	end.
 
 %% Streams.

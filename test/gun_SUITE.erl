@@ -57,6 +57,20 @@ groups() ->
 
 %% Tests.
 
+alpn_negotiation_failed_no_crash(_) ->
+	doc("A peer selecting an ALPN protocol that was never advertised "
+		"must not crash the caller. (RFC 7301)"),
+	{ok, http2} = gun_protocols:negotiated({ok, <<"h2">>}, [http2, http]),
+	{ok, http} = gun_protocols:negotiated({ok, <<"http/1.1">>}, [http2, http]),
+	{error, {alpn_negotiation_failed, <<"h2">>}} =
+		gun_protocols:negotiated({ok, <<"h2">>}, [http]),
+	{error, {alpn_negotiation_failed, <<"http/1.1">>}} =
+		gun_protocols:negotiated({ok, <<"http/1.1">>}, [http2]),
+	{ok, http2} = gun_protocols:negotiated({error, protocol_not_negotiated}, [http2]),
+	{ok, http} = gun_protocols:negotiated({error, protocol_not_negotiated}, [http2, http]),
+	{error, {alpn_negotiation_failed, <<"h2c">>}} =
+		gun_protocols:negotiated({ok, <<"h2c">>}, [http2, http]).
+
 atom_header_name(_) ->
 	doc("Header names may be given as atom."),
 	{ok, OriginPid, OriginPort} = init_origin(tcp, http),
@@ -235,6 +249,26 @@ invalid_request_headers_raise_headers(_) ->
 	end,
 	gun:close(Pid).
 
+invalid_content_length_raise(_) ->
+	doc("An unparseable content-length raises in the caller "
+		"before the request is sent to the connection. "
+		"invalid_request_headers => ignore skips that check."),
+	{ok, Pid} = gun:open("localhost", 12345, #{protocols => [http]}),
+	%% The connection will not succeed, but we don't need it to.
+	try
+		gun:headers(Pid, "POST", "/", [
+			{<<"content-length">>, <<"not-a-number">>}
+		]),
+		ct:fail("expected exception")
+	catch
+		error:{invalid_request_header, <<"content-length">>, _} -> ok
+	end,
+	StreamRef = gun:headers(Pid, "POST", "/", [
+		{<<"content-length">>, <<"not-a-number">>}
+	], #{invalid_request_headers => ignore}),
+	true = is_reference(StreamRef),
+	gun:close(Pid).
+
 invalid_request_headers_raise_request(_) ->
 	doc("Ensure invalid request headers raise an exception."),
 	{ok, Pid} = gun:open("localhost", 12345, #{protocols => [http]}),
@@ -384,6 +418,27 @@ invalid_request_line_raise_connect_nul(_) ->
 		error:{invalid_request_line, host, _} -> ok
 	end,
 	gun:close(Pid).
+
+iodata_request_content_length(_) ->
+	doc("A content-length request header given as an iolist is accepted."),
+	{ok, OriginPid, OriginPort} = init_origin(tcp, http,
+		fun(Parent, _, ClientSocket, ClientTransport) ->
+			{ok, Data} = ClientTransport:recv(ClientSocket, 0, 1000),
+			Parent ! {self(), Data}
+		end),
+	{ok, ConnPid} = gun:open("localhost", OriginPort),
+	{ok, http} = gun:await_up(ConnPid),
+	_ = gun:headers(ConnPid, "POST", "/", [
+		{<<"content-length">>, "5"}
+	]),
+	Data = receive
+		{OriginPid, Bin} when is_binary(Bin) ->
+			Bin
+	after 5000 ->
+		error(timeout)
+	end,
+	{_, _} = binary:match(Data, <<"content-length: 5">>),
+	gun:close(ConnPid).
 
 keepalive_infinity(_) ->
 	doc("Ensure infinity for keepalive is accepted by all protocols."),
@@ -806,6 +861,34 @@ set_owner(_) ->
 	#{owner := Self} = gun:info(ConnPid),
 	gun:close(ConnPid).
 
+set_owner_after_shutdown_no_crash(_) ->
+	doc("set_owner during shutdown must reply with an error "
+		"instead of crashing the connection."),
+	{ok, _, OriginPort} = init_origin(tcp, http,
+		fun(_, _, _, _) -> timer:sleep(5000) end),
+	{ok, ConnPid} = gun:open("localhost", OriginPort, #{
+		http_opts => #{closing_timeout => 5000}
+	}),
+	{ok, http} = gun:await_up(ConnPid),
+	_ = gun:get(ConnPid, "/"),
+	MRef = monitor(process, ConnPid),
+	ok = gun:shutdown(ConnPid),
+	gun:set_owner(ConnPid, self()),
+	receive
+		{gun_error, ConnPid, {badstate, _}} ->
+			ok
+	after 5000 ->
+		error(timeout)
+	end,
+	receive
+		{'DOWN', MRef, process, ConnPid, Reason} ->
+			error({unexpected_crash, Reason})
+	after 500 ->
+		ok
+	end,
+	demonitor(MRef, [flush]),
+	gun:close(ConnPid).
+
 shutdown_reason(_) ->
 	doc("The last connection failure must be propagated."),
 	do_shutdown_reason().
@@ -886,6 +969,7 @@ stream_info_http2(_) ->
 	}),
 	{ok, http2} = gun:await_up(Pid),
 	handshake_completed = receive_from(OriginPid),
+	{ok, undefined} = gun:stream_info(Pid, undefined),
 	{ok, undefined} = gun:stream_info(Pid, make_ref()),
 	StreamRef = gun:get(Pid, "/"),
 	Self = self(),
