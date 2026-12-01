@@ -38,6 +38,7 @@ all() ->
 		degraded_configuration_error,
 		metrics_idle,
 		metrics_streams,
+		metrics_active_and_pending_streams,
 		cancel_releases_stream_slot,
 		kill_conn_releases_stream_count,
 		cancel_h1_survives_in_flight_response,
@@ -59,6 +60,7 @@ end_per_suite(_) ->
 		max_streams_h2_no_wait,
 		reconnect_h1,
 		metrics_streams,
+		metrics_active_and_pending_streams,
 		cancel_releases_stream_slot,
 		kill_conn_releases_stream_count,
 		cancel_h1_survives_in_flight_response
@@ -616,6 +618,39 @@ metrics_streams(_Config) ->
 	%% Poll until event handler has counted all 5 streams and manager has processed SETTINGS.
 	ok = wait_for_metrics(Authority, Scope, #{size => 1, active => 1, streams => 5, full => 1,
 		high => 1, max_streams => 5}).
+
+metrics_active_and_pending_streams(_Config) ->
+	doc("Confirm pool metrics add together active and reserved-but-not-started "
+		"streams on the same connection, rather than counting only one kind, "
+		"so a connection can be reported full from the mix of the two."),
+	ProtoOpts = do_proto_opts(),
+	{ok, _} = cowboy:start_clear(?FUNCTION_NAME, [], ProtoOpts#{max_concurrent_streams => 5}),
+	Port = ranch:get_port(?FUNCTION_NAME),
+	Authority = iolist_to_binary(["localhost:", integer_to_binary(Port)]),
+	Scope = ?FUNCTION_NAME,
+	{ok, ManagerPid} = gun_pool:start_pool("localhost", Port, #{
+		conn_opts => #{protocols => [http2]},
+		scope => Scope,
+		size => 1
+	}),
+	gun_pool:await_up(ManagerPid),
+	%% Open 3 real in-flight streams. These are only counted as active
+	%% once the connection process has started sending them.
+	[gun_pool:get("/delay", #{<<"host">> => Authority}, #{scope => Scope})
+		|| _ <- lists:seq(1, 3)],
+	ok = wait_for_metrics(Authority, Scope, #{streams => 3, full => 0, high => 0}),
+	%% Simulate 2 more streams that the manager has reserved on checkout
+	%% but that the connection process has not started yet. That window
+	%% is normally too narrow to hit reliably by timing (the connection
+	%% converts a reservation to an active stream as soon as it starts
+	%% sending the request), so poke the pending counter directly via
+	%% the ETS table exposed by info/1 instead.
+	{operational, #{lookup := #{table := Tid}, conns := Conns}} = gun_pool:info(ManagerPid),
+	[ConnPid] = maps:keys(Conns),
+	_ = ets:update_counter(Tid, ConnPid, {3, 2}, {ConnPid, 0, 0}),
+	%% 3 active + 2 pending reaches the server's max_concurrent_streams,
+	%% even though neither count alone does.
+	ok = wait_for_metrics(Authority, Scope, #{streams => 5, full => 1, high => 1}).
 
 cancel_releases_stream_slot(_Config) ->
 	doc("Confirm cancelling a stream frees its slot in the pool's "
