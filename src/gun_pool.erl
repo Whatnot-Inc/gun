@@ -103,6 +103,7 @@
 
 -type opts() :: #{
 	conn_opts => gun:opts(),
+	goaway_replace => immediate | on_close,
 	scope => any(),
 	setup_fun => {fun((pid(), setup_msg(), any()) -> any()), any()},
 	size => non_neg_integer()
@@ -150,7 +151,11 @@
 	host :: inet:hostname() | inet:ip_address(),
 	port :: inet:port_number(),
 	opts :: opts(),
-	conns :: #{pid() => down | {setup, any()} | {up, http | http2 | ws | raw, map()}},
+	conns :: #{pid() => down | {setup, any()} | {up, http | http2 | ws | raw, map()}
+	           %% A connection received a GOAWAY and no longer accepts new
+	           %% streams. `Replaced` tracks whether a replacement connection
+	           %% has already been spawned for it (goaway_replace=immediate).
+	           | {draining, Replaced :: boolean()}},
 	conns_meta = #{} :: meta(),
 	await_up = [] :: [{pid(), any()}],
 	lookup :: #{table := ets:tid(), active := atomics:atomics_ref(),
@@ -636,6 +641,7 @@ conn_opts(#{table := Tid}, Opts) ->
 			table => Tid
 		}},
 		http2_opts => H2Opts#{
+			notify_goaway => true,
 			notify_settings_changed => true
 		}
 	}.
@@ -700,9 +706,18 @@ maybe_operational(StateData=#state{await_up=AwaitUp}) ->
 				[{reply, ReplyTo, ok} || ReplyTo <- AwaitUp]}
 	end.
 
+%% A draining connection is never going to be up again (its replacement,
+%% if any, is a separate entry) so it must not keep the pool degraded
+%% forever while it finishes serving its remaining streams. But a pool
+%% left with nothing except draining connections has no capacity at
+%% all and must stay degraded, rather than vacuously appear operational.
 is_degraded(#state{conns=Conns0}) ->
-	Conns = maps:to_list(Conns0),
-	length(Conns) =/= length([up || {_, State} <- Conns, is_up(State)]).
+	Conns = [C || C={_, State} <- maps:to_list(Conns0), not is_draining(State)],
+	(Conns =:= [] andalso Conns0 =/= #{})
+		orelse length(Conns) =/= length([up || {_, State} <- Conns, is_up(State)]).
+
+is_draining({draining, _}) -> true;
+is_draining(_) -> false.
 
 %% HTTP/2 is not up until the server SETTINGS are stored. The map
 %% has no max_concurrent_streams key until then. When the server
@@ -741,20 +756,60 @@ handle_common(info, {gun_notify, ConnPid, settings_changed, Settings}, _,
 	{up, http2, _} = maps:get(ConnPid, Conns),
 	metrics_update_max_streams(Lookup, Settings),
 	maybe_operational(StateData0#state{conns=Conns#{ConnPid => {up, http2, Settings}}});
+%% The server is going away. The connection keeps serving the streams
+%% it already has but must no longer be routed new ones. Depending on
+%% goaway_replace a replacement connection is spawned right away, or
+%% only once this connection actually goes down.
+handle_common(info, {gun_notify, ConnPid, goaway, _Info}, _,
+		StateData0=#state{host=Host, port=Port, opts=Opts,
+			lookup=Lookup=#{active := Active}, conns=Conns}) ->
+	case maps:get(ConnPid, Conns) of
+		{up, _, _} ->
+			atomics:sub(Active, 1, 1),
+			case maps:get(goaway_replace, Opts, immediate) of
+				immediate ->
+					ConnOpts = conn_opts(Lookup, Opts),
+					{ok, NewConnPid} = gun:open(Host, Port, ConnOpts),
+					_ = monitor(process, NewConnPid),
+					StateData = StateData0#state{conns=Conns#{
+						ConnPid => {draining, true},
+						NewConnPid => down
+					}},
+					{next_state, degraded, StateData};
+				on_close ->
+					StateData = StateData0#state{
+						conns=Conns#{ConnPid => {draining, false}}},
+					{next_state, degraded, StateData}
+			end;
+		_ ->
+			%% Duplicate GOAWAY, or received after the connection was
+			%% already marked as draining/down. Nothing more to do.
+			keep_state_and_data
+	end;
 handle_common(info, {gun_down, ConnPid, Protocol, _Reason, _KilledStreams}, _,
 		StateData=#state{lookup=#{active := Active}, conns=Conns}) ->
-	{up, Protocol, _} = maps:get(ConnPid, Conns),
-	atomics:sub(Active, 1, 1),
-	{next_state, degraded, StateData#state{conns=Conns#{ConnPid => down}}};
+	case maps:get(ConnPid, Conns) of
+		{up, Protocol, _} ->
+			atomics:sub(Active, 1, 1),
+			{next_state, degraded, StateData#state{conns=Conns#{ConnPid => down}}};
+		{draining, _} ->
+			%% Already evicted when the GOAWAY was received.
+			{next_state, degraded, StateData}
+	end;
 %% @todo We do not want to reconnect automatically when the pool is dynamic.
 handle_common(info, {'DOWN', _MRef, process, ConnPid0, Reason}, _, StateData0) ->
 	%% gun_down fires before DOWN in normal cases and already decrements active.
 	%% Guard against sudden process death (no gun_down) where the conn is still up.
-	_ = case maps:get(ConnPid0, StateData0#state.conns, undefined) of
-		{up, _, _} ->
+	{WasActive, AlreadyReplaced} = case maps:get(ConnPid0, StateData0#state.conns, undefined) of
+		{up, _, _} -> {true, false};
+		{draining, Replaced} -> {false, Replaced};
+		_ -> {false, false}
+	end,
+	_ = case WasActive of
+		true ->
 			#state{lookup=#{active := Active}} = StateData0,
 			atomics:sub(Active, 1, 1);
-		_ ->
+		false ->
 			ok
 	end,
 	StateData=#state{host=Host, port=Port, opts=Opts, lookup=Lookup, conns=Conns}
@@ -763,6 +818,10 @@ handle_common(info, {'DOWN', _MRef, process, ConnPid0, Reason}, _, StateData0) -
 		%% The process is down because of a configuration error.
 		%% Do NOT attempt to reconnect, leave the pool in a degraded state.
 		badarg ->
+			{next_state, degraded, StateData};
+		%% A replacement connection was already spawned when the GOAWAY
+		%% was received (goaway_replace=immediate); do not over-provision.
+		_ when AlreadyReplaced ->
 			{next_state, degraded, StateData};
 		_ ->
 			ConnOpts = conn_opts(Lookup, Opts),

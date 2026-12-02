@@ -238,6 +238,7 @@
 	flow => pos_integer(),
 	keepalive => timeout(),
 	keepalive_tolerance => non_neg_integer(),
+	notify_goaway => boolean(),
 	notify_settings_changed => boolean(),
 
 	%% Options copied from cow_http2_machine.

@@ -16,13 +16,16 @@ Settings :: map()
 
 Optional event notification.
 
-Only two event notifications currently exist:
+The following event notifications currently exist:
 
 * `settings_changed` informs the user that the server has
   modified its connection settings.
 
 * `ping_ack` informs the user that acknowledgement for a
   user ping was received.
+
+* `goaway` informs the user that a GOAWAY frame was received
+  from the server (HTTP/2 only).
 
 == Elements
 
@@ -33,12 +36,13 @@ The pid of the Gun connection process.
 Event::
 
 Identifier for the event. Currently can only be
-`settings_changed` or `ping_ack`.
+`settings_changed`, `ping_ack` or `goaway`.
 
 Data::
 
-Data for the event. Currently can only be the
-new connection settings, or the ping reference.
+Data for the event. For `settings_changed`, the new connection
+settings. For `ping_ack`, the ping reference. For `goaway`,
+a map containing `last_stream_id` and `reason`.
 
 == Changelog
 
