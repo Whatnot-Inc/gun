@@ -152,9 +152,6 @@
 	port :: inet:port_number(),
 	opts :: opts(),
 	conns :: #{pid() => down | {setup, any()} | {up, http | http2 | ws | raw, map()}
-	           %% A connection received a GOAWAY and no longer accepts new
-	           %% streams. `Replaced` tracks whether a replacement connection
-	           %% has already been spawned for it (goaway_replace=immediate).
 	           | {draining, Replaced :: boolean()}},
 	conns_meta = #{} :: meta(),
 	await_up = [] :: [{pid(), any()}],
