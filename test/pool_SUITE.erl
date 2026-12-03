@@ -761,9 +761,7 @@ goaway_evicts_connection(_Config) ->
 
 draining_connection_receives_no_new_streams(_Config) ->
 	doc("A connection marked draining after a GOAWAY is excluded from "
-		"checkout and never receives new streams, even though it still "
-		"has spare capacity and is still open, whether or not its "
-		"replacement is up yet."),
+		"checkout and never receives new streams"),
 	{AcceptorPid, Port} = start_goaway_origin(),
 	Scope = ?FUNCTION_NAME,
 	{ok, ManagerPid} = gun_pool:start_pool("localhost", Port, #{
