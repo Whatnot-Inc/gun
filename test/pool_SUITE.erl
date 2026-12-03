@@ -44,8 +44,7 @@ all() ->
 		kill_conn_releases_stream_count,
 		cancel_h1_survives_in_flight_response,
 		max_streams_h2_no_wait,
-		goaway_evicts_connection_immediate,
-		goaway_evicts_connection_on_close,
+		goaway_evicts_connection,
 		draining_connection_receives_no_new_streams
 	].
 
@@ -716,10 +715,9 @@ cancel_h1_survives_in_flight_response(_Config) ->
 	{response, nofin, 200, _} = gun_pool:await(StreamRef),
 	{ok, <<"Hello world!">>} = gun_pool:await_body(StreamRef).
 
-goaway_evicts_connection_immediate(_Config) ->
+goaway_evicts_connection(_Config) ->
 	doc("A GOAWAY from the server evicts the connection from the pool "
-		"and a replacement connection is spawned right away "
-		"(goaway_replace=immediate, the default)."),
+		"and a replacement connection is spawned right away."),
 	{AcceptorPid, Port} = start_goaway_origin(),
 	Scope = ?FUNCTION_NAME,
 	{ok, ManagerPid} = gun_pool:start_pool("localhost", Port, #{
@@ -743,7 +741,7 @@ goaway_evicts_connection_immediate(_Config) ->
 	%% The evicted connection is marked draining right away, without
 	%% waiting for it to actually close, and a replacement is spawned.
 	ok = wait_for_conns(ManagerPid, fun(Conns) ->
-		maps:get(ConnPid1, Conns, undefined) =:= {draining, true}
+		maps:get(ConnPid1, Conns, undefined) =:= draining
 			andalso map_size(Conns) =:= 2
 	end),
 	{connected, _OriginConn2} = receive_from(AcceptorPid),
@@ -761,57 +759,15 @@ goaway_evicts_connection_immediate(_Config) ->
 		ConnPid =:= ConnPid2
 	end, lists:seq(1, 5)).
 
-goaway_evicts_connection_on_close(_Config) ->
-	doc("A GOAWAY from the server evicts the connection from the pool "
-		"but, with goaway_replace=on_close, no replacement connection "
-		"is spawned until the evicted connection actually goes down."),
-	{AcceptorPid, Port} = start_goaway_origin(),
-	Scope = ?FUNCTION_NAME,
-	{ok, ManagerPid} = gun_pool:start_pool("localhost", Port, #{
-		conn_opts => #{protocols => [http2], retry => 0},
-		goaway_replace => on_close,
-		scope => Scope,
-		size => 1
-	}),
-	{connected, OriginConn1} = receive_from(AcceptorPid),
-	gun_pool:await_up(ManagerPid),
-	{operational, #{conns := Conns0}} = gun_pool:info(ManagerPid),
-	[ConnPid1] = maps:keys(Conns0),
-	%% Keep a stream in flight (the origin never answers it) so the
-	%% connection has something left to drain and doesn't just close
-	%% outright the moment it has sent and received GOAWAY.
-	{async, {ConnPid1, _}} = gun_pool:get("/",
-		#{<<"host">> => ["localhost:", integer_to_binary(Port)]},
-		#{scope => Scope}),
-	%% Last stream ID 1: the one stream opened above was processed
-	%% (or at least not rejected) and must be left alone.
-	OriginConn1 ! {send_goaway, 1},
-	%% The connection is marked draining but no replacement is spawned:
-	%% the pool is degraded and has no usable connection in the meantime.
-	ok = wait_for_conns(ManagerPid, fun(Conns) ->
-		Conns =:= #{ConnPid1 => {draining, false}}
-	end),
-	{degraded, _} = gun_pool:info(ManagerPid),
-	{error, no_connection_available, _} = gun_pool:get("/",
-		#{<<"host">> => ["localhost:", integer_to_binary(Port)]},
-		#{scope => Scope}),
-	%% Closing the drained connection makes the pool spawn its
-	%% replacement the way it would for any other dead connection.
-	OriginConn1 ! stop,
-	gun_pool:await_up(ManagerPid),
-	{operational, #{conns := Conns1}} = gun_pool:info(ManagerPid),
-	[ConnPid2] = maps:keys(Conns1),
-	true = ConnPid2 =/= ConnPid1.
-
 draining_connection_receives_no_new_streams(_Config) ->
 	doc("A connection marked draining after a GOAWAY is excluded from "
 		"checkout and never receives new streams, even though it still "
-		"has spare capacity and is still open."),
+		"has spare capacity and is still open, whether or not its "
+		"replacement is up yet."),
 	{AcceptorPid, Port} = start_goaway_origin(),
 	Scope = ?FUNCTION_NAME,
 	{ok, ManagerPid} = gun_pool:start_pool("localhost", Port, #{
 		conn_opts => #{protocols => [http2], retry => 0},
-		goaway_replace => on_close,
 		scope => Scope,
 		size => 1
 	}),
@@ -829,18 +785,20 @@ draining_connection_receives_no_new_streams(_Config) ->
 	%% (or at least not rejected) and must be left alone.
 	OriginConn ! {send_goaway, 1},
 	ok = wait_for_conns(ManagerPid, fun(Conns) ->
-		maps:get(ConnPid, Conns, undefined) =:= {draining, false}
+		maps:get(ConnPid, Conns, undefined) =:= draining
+			andalso map_size(Conns) =:= 2
 	end),
-	%% The connection has plenty of spare capacity (one stream out of
-	%% the server's limit of 100) but is never given out again: every
-	%% checkout fails rather than landing on the draining connection.
+	{connected, _OriginConn2} = receive_from(AcceptorPid),
+	gun_pool:await_up(ManagerPid),
+	{operational, #{conns := Conns1}} = gun_pool:info(ManagerPid),
+	[ReplacementPid] = maps:keys(Conns1) -- [ConnPid],
+	%% Once the replacement is up, every checkout lands on it, never on
+	%% the still-open draining connection.
 	true = lists:all(fun(_) ->
-		case gun_pool:get("/",
-				#{<<"host">> => ["localhost:", integer_to_binary(Port)]},
-				#{scope => Scope}) of
-			{error, no_connection_available, _} -> true;
-			_ -> false
-		end
+		{async, {ReplacementPid, _}} = gun_pool:get("/",
+			#{<<"host">> => ["localhost:", integer_to_binary(Port)]},
+			#{scope => Scope}),
+		true
 	end, lists:seq(1, 10)).
 
 %% Minimal raw HTTP/2 origin that lets a test trigger a server-sent
