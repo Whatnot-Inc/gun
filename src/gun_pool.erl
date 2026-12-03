@@ -607,12 +607,9 @@ init({Host, Port, Opts}) ->
 		active => Active
 	}}),
 	Lookup = #{table => Tid, active => Active, pool_key => PoolKey},
-	ConnOpts = conn_opts(Lookup, Opts),
-	Conns = maps:from_list([begin
-		{ok, ConnPid} = gun:open(Host, Port, ConnOpts),
-		_ = monitor(process, ConnPid),
-		{ConnPid, down}
-	end || _ <- lists:seq(1, Size)]),
+	Conns = maps:from_list([
+		{spawn_conn(Host, Port, Lookup, Opts), down}
+	|| _ <- lists:seq(1, Size)]),
 	State = #state{
 		host=Host,
 		port=Port,
@@ -642,6 +639,12 @@ conn_opts(#{table := Tid}, Opts) ->
 			notify_settings_changed => true
 		}
 	}.
+
+spawn_conn(Host, Port, Lookup, Opts) ->
+	ConnOpts = conn_opts(Lookup, Opts),
+	{ok, ConnPid} = gun:open(Host, Port, ConnOpts),
+	_ = monitor(process, ConnPid),
+	ConnPid.
 
 %% We use the degraded state as long as at least one connection is degraded.
 %% @todo Probably keep count of connections separately to avoid counting every time.
@@ -765,9 +768,7 @@ handle_common(info, {gun_notify, ConnPid, goaway, _Info}, _,
 			atomics:sub(Active, 1, 1),
 			case maps:get(goaway_replace, Opts, immediate) of
 				immediate ->
-					ConnOpts = conn_opts(Lookup, Opts),
-					{ok, NewConnPid} = gun:open(Host, Port, ConnOpts),
-					_ = monitor(process, NewConnPid),
+					NewConnPid = spawn_conn(Host, Port, Lookup, Opts),
 					StateData = StateData0#state{conns=Conns#{
 						ConnPid => {draining, true},
 						NewConnPid => down
@@ -821,9 +822,7 @@ handle_common(info, {'DOWN', _MRef, process, ConnPid0, Reason}, _, StateData0) -
 		_ when AlreadyReplaced ->
 			{next_state, degraded, StateData};
 		_ ->
-			ConnOpts = conn_opts(Lookup, Opts),
-			{ok, ConnPid} = gun:open(Host, Port, ConnOpts),
-			_ = monitor(process, ConnPid),
+			ConnPid = spawn_conn(Host, Port, Lookup, Opts),
 			{next_state, degraded, StateData#state{conns=Conns#{ConnPid => down}}}
 	end;
 handle_common({call, From}, info, StateName, #state{host=Host, port=Port,
