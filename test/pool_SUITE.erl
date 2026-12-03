@@ -45,7 +45,8 @@ all() ->
 		cancel_h1_survives_in_flight_response,
 		max_streams_h2_no_wait,
 		goaway_evicts_connection_immediate,
-		goaway_evicts_connection_on_close
+		goaway_evicts_connection_on_close,
+		draining_connection_receives_no_new_streams
 	].
 
 init_per_suite(Config) ->
@@ -801,6 +802,46 @@ goaway_evicts_connection_on_close(_Config) ->
 	{operational, #{conns := Conns1}} = gun_pool:info(ManagerPid),
 	[ConnPid2] = maps:keys(Conns1),
 	true = ConnPid2 =/= ConnPid1.
+
+draining_connection_receives_no_new_streams(_Config) ->
+	doc("A connection marked draining after a GOAWAY is excluded from "
+		"checkout and never receives new streams, even though it still "
+		"has spare capacity and is still open."),
+	{AcceptorPid, Port} = start_goaway_origin(),
+	Scope = ?FUNCTION_NAME,
+	{ok, ManagerPid} = gun_pool:start_pool("localhost", Port, #{
+		conn_opts => #{protocols => [http2], retry => 0},
+		goaway_replace => on_close,
+		scope => Scope,
+		size => 1
+	}),
+	{connected, OriginConn} = receive_from(AcceptorPid),
+	gun_pool:await_up(ManagerPid),
+	{operational, #{conns := Conns0}} = gun_pool:info(ManagerPid),
+	[ConnPid] = maps:keys(Conns0),
+	%% Keep a stream in flight (the origin never answers it) so the
+	%% connection has something left to drain and doesn't just close
+	%% outright the moment it has sent and received GOAWAY.
+	{async, {ConnPid, _}} = gun_pool:get("/",
+		#{<<"host">> => ["localhost:", integer_to_binary(Port)]},
+		#{scope => Scope}),
+	%% Last stream ID 1: the one stream opened above was processed
+	%% (or at least not rejected) and must be left alone.
+	OriginConn ! {send_goaway, 1},
+	ok = wait_for_conns(ManagerPid, fun(Conns) ->
+		maps:get(ConnPid, Conns, undefined) =:= {draining, false}
+	end),
+	%% The connection has plenty of spare capacity (one stream out of
+	%% the server's limit of 100) but is never given out again: every
+	%% checkout fails rather than landing on the draining connection.
+	true = lists:all(fun(_) ->
+		case gun_pool:get("/",
+				#{<<"host">> => ["localhost:", integer_to_binary(Port)]},
+				#{scope => Scope}) of
+			{error, no_connection_available, _} -> true;
+			_ -> false
+		end
+	end, lists:seq(1, 10)).
 
 %% Minimal raw HTTP/2 origin that lets a test trigger a server-sent
 %% GOAWAY on demand. Unlike gun_test:init_origin/3, it accepts any
