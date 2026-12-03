@@ -807,8 +807,6 @@ handle_common(info, {'DOWN', _MRef, process, ConnPid0, Reason}, _, StateData0) -
 		%% Do NOT attempt to reconnect, leave the pool in a degraded state.
 		badarg ->
 			{next_state, degraded, StateData};
-		%% A replacement connection was already spawned when the GOAWAY
-		%% was received; do not over-provision.
 		_ when WasDraining ->
 			{next_state, degraded, StateData};
 		_ ->
