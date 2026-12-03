@@ -2,7 +2,7 @@
 
 PROJECT = whatnot_gun
 PROJECT_DESCRIPTION = HTTP/1.1, HTTP/2 and Websocket client for Erlang/OTP.
-PROJECT_VERSION = 2.7.0
+PROJECT_VERSION = 2.8.0
 
 # The OTP application is renamed to whatnot_gun for the Whatnot fork, but the
 # modules, application callback, and supervisor keep their upstream `gun_*`
@@ -23,7 +23,7 @@ CT_OPTS += -ct_hooks gun_ct_hook [] # -boot start_sasl
 LOCAL_DEPS = public_key ssl
 
 DEPS = cowlib
-dep_cowlib = git https://github.com/ninenines/cowlib 2.21.0
+dep_cowlib = git https://github.com/ninenines/cowlib 2.22.0
 
 ifeq ($(GUN_QUICER),1)
 DEPS += quicer
@@ -50,15 +50,15 @@ define HEX_TARBALL_EXTRA_METADATA
 #{
 	licenses => [<<"ISC">>],
 	links => #{
-		<<"Function reference">> => <<"https://ninenines.eu/docs/en/gun/2.7/manual/">>,
-		<<"User guide">> => <<"https://ninenines.eu/docs/en/gun/2.7/guide/">>,
+		<<"Function reference">> => <<"https://ninenines.eu/docs/en/gun/2.8/manual/">>,
+		<<"User guide">> => <<"https://ninenines.eu/docs/en/gun/2.8/guide/">>,
 		<<"GitHub">> => <<"https://github.com/ninenines/gun">>,
 		<<"Sponsor">> => <<"https://github.com/sponsors/essen">>
 	}
 }
 endef
 
-hex_req_cowlib = >= 2.21.0 and < 3.0.0
+hex_req_cowlib = >= 2.22.0 and < 3.0.0
 
 # Standard targets.
 
