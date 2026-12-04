@@ -1196,15 +1196,7 @@ request1(State0=#http2_state{socket=Socket, transport=Transport, opts=Opts,
 			{Error, CookieStore, EvHandlerState1}
 	end.
 
-%% Normal request. New streams are rejected once we know the connection
-%% is going away, whether because we received a GOAWAY frame from the
-%% server or because we are ourselves shutting down.
-request_common(State=#http2_state{status=Status}, StreamRef,
-		ReplyTo, CookieStore, _, EvHandlerState, _, _)
-		when is_reference(StreamRef), (Status =:= goaway) or (Status =:= closing) ->
-	gun:reply(ReplyTo, {gun_error, self(), stream_ref(State, StreamRef),
-		{badstate, 'The connection is going away.'}}),
-	{[], CookieStore, EvHandlerState};
+%% Normal request.
 request_common(State=#http2_state{http2_machine=HTTP2Machine}, StreamRef,
 		ReplyTo, CookieStore, _, EvHandlerState, OnRequest, _)
 		when is_reference(StreamRef) ->
