@@ -46,6 +46,7 @@ a map containing `last_stream_id` and `reason`.
 
 == Changelog
 
+* *2.8.1*: The `goaway` event was added.
 * *2.2*: Message introduced.
 
 == Examples

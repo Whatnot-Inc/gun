@@ -679,6 +679,7 @@ By default no user option is defined.
 
 == Changelog
 
+* *2.8.1*: The `notify_goaway` HTTP/2 option was added.
 * *2.8*: The `max_header_list_size` HTTP/2 option was added.
 * *2.6*: The `max_headers` HTTP/1.1 option was added.
 * *2.5*: The `max_headers` HTTP/2 option was added.
