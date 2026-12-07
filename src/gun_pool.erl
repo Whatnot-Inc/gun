@@ -749,10 +749,15 @@ handle_common(cast, {unreserve_stream, ConnPid}, _, #state{lookup=#{table := Tid
 	keep_state_and_data;
 handle_common(info, {gun_notify, ConnPid, settings_changed, Settings}, _,
 		StateData0=#state{conns=Conns, lookup=Lookup}) ->
-	%% Assert that the state is correct.
-	{up, http2, _} = maps:get(ConnPid, Conns),
-	metrics_update_max_streams(Lookup, Settings),
-	maybe_operational(StateData0#state{conns=Conns#{ConnPid => {up, http2, Settings}}});
+	case maps:get(ConnPid, Conns) of
+		{up, http2, _} ->
+			metrics_update_max_streams(Lookup, Settings),
+			maybe_operational(StateData0#state{conns=Conns#{ConnPid => {up, http2, Settings}}});
+		_ ->
+			%% Settings update from a connection that is draining or no
+			%% longer up. Nothing to update; new streams won't go to it.
+			keep_state_and_data
+	end;
 %% The server is going away. The connection keeps serving the streams
 %% it already has but must no longer be routed new ones. A replacement
 %% connection is spawned right away so the pool doesn't lose capacity
