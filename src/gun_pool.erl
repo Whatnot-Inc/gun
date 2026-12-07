@@ -782,6 +782,9 @@ handle_common(info, {gun_down, ConnPid, Protocol, _Reason, _KilledStreams}, _,
 			{next_state, degraded, StateData#state{conns=Conns#{ConnPid => down}}};
 		draining ->
 			%% Already evicted, and replaced, when the GOAWAY was received.
+			%% Nothing left to drain: kill it now so Gun's own retry logic
+			%% doesn't reconnect it under the same pid.
+			_ = gun:close(ConnPid),
 			{next_state, degraded, StateData}
 	end;
 %% @todo We do not want to reconnect automatically when the pool is dynamic.
