@@ -788,9 +788,11 @@ handle_common(info, {gun_down, ConnPid, Protocol, _Reason, _KilledStreams}, _,
 		draining ->
 			%% Already evicted, and replaced, when the GOAWAY was received.
 			%% Nothing left to drain: kill it now so Gun's own retry logic
-			%% doesn't reconnect it under the same pid.
+			%% doesn't reconnect it under the same pid. Its demise doesn't
+			%% affect readiness (is_degraded already ignores draining
+			%% connections), so recompute instead of forcing degraded.
 			_ = gun:close(ConnPid),
-			{next_state, degraded, StateData}
+			maybe_operational(StateData)
 	end;
 %% @todo We do not want to reconnect automatically when the pool is dynamic.
 handle_common(info, {'DOWN', _MRef, process, ConnPid0, Reason}, _, StateData0) ->
@@ -816,7 +818,11 @@ handle_common(info, {'DOWN', _MRef, process, ConnPid0, Reason}, _, StateData0) -
 		badarg ->
 			{next_state, degraded, StateData};
 		_ when WasDraining ->
-			{next_state, degraded, StateData};
+			%% The draining connection's replacement was already spawned
+			%% when the GOAWAY was received, and is_degraded already
+			%% ignores draining connections. Recompute instead of forcing
+			%% degraded, so a healthy pool doesn't get stuck degraded.
+			maybe_operational(StateData);
 		_ ->
 			ConnPid = spawn_conn(Host, Port, Lookup, Opts),
 			{next_state, degraded, StateData#state{conns=Conns#{ConnPid => down}}}
