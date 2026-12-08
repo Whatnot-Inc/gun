@@ -23,7 +23,6 @@
 -export([info/1]).
 -export([close/1]).
 -export([shutdown/1]).
--export([drain/1]).
 
 %% Requests.
 -export([delete/2]).
@@ -236,7 +235,6 @@
 	closing_timeout => timeout(),
 	content_handlers => gun_content_handler:opt(),
 	cookie_ignore_informational => boolean(),
-	drain_on_goaway => boolean(),
 	flow => pos_integer(),
 	keepalive => timeout(),
 	keepalive_tolerance => non_neg_integer(),
@@ -330,7 +328,7 @@
 
 -record(state, {
 	owner :: pid(),
-	status :: {up, reference()} | {down, any()} | shutdown | draining,
+	status :: {up, reference()} | {down, any()} | shutdown,
 	host :: inet:hostname() | inet:ip_address(),
 	port :: inet:port_number(),
 	origin_scheme :: binary(),
@@ -589,12 +587,6 @@ close(ServerPid) ->
 -spec shutdown(pid()) -> ok.
 shutdown(ServerPid) ->
 	gen_statem:cast(ServerPid, shutdown).
-
-%% Like shutdown/1 but for a connection that is draining because the
-%% remote end sent a GOAWAY and the owner doesn't want to restart it.
--spec drain(pid()) -> ok.
-drain(ServerPid) ->
-	gen_statem:cast(ServerPid, drain).
 
 %% Requests.
 
@@ -1960,13 +1952,6 @@ handle_common(cast, shutdown, StateName, State=#state{
 		_ ->
 			closing(status(State, shutdown), shutdown)
 	end;
-%% Unlike shutdown, draining does not send our own GOAWAY or start the
-%% closing handshake: the streams we already have keep running exactly
-%% as they were, we just stop retrying once the connection drops.
-handle_common(cast, drain, _, State=#state{status={up, _}}) ->
-	{keep_state, status(State, draining)};
-handle_common(cast, drain, _, _) ->
-	keep_state_and_data;
 %% We stop when the owner is down.
 %% @todo We need to demonitor/flush when the status is no longer up.
 handle_common(info, {'DOWN', OwnerRef, process, Owner, Reason}, StateName, State=#state{
@@ -2103,8 +2088,6 @@ disconnect(State0=#state{owner=Owner, status=Status, opts=Opts,
 			owner_down(DownReason, State1);
 		shutdown ->
 			{stop, shutdown, State1};
-		draining ->
-			{stop, {shutdown, draining}, State1};
 		{up, _} ->
 			%% We closed the socket, discard any remaining socket events.
 			disconnect_flush(State1),

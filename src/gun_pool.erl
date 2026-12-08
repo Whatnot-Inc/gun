@@ -150,8 +150,7 @@
 	host :: inet:hostname() | inet:ip_address(),
 	port :: inet:port_number(),
 	opts :: opts(),
-	conns :: #{pid() => down | {setup, any()} | {up, http | http2 | ws | raw, map()}
-	           | draining},
+	conns :: #{pid() => down | {setup, any()} | {up, http | http2 | ws | raw, map()}},
 	conns_meta = #{} :: meta(),
 	await_up = [] :: [{pid(), any()}],
 	lookup :: #{table := ets:tid(), active := atomics:atomics_ref(),
@@ -635,8 +634,7 @@ conn_opts(#{table := Tid}, Opts) ->
 		}},
 		http2_opts => H2Opts#{
 			notify_goaway => true,
-			notify_settings_changed => true,
-			drain_on_goaway => true
+			notify_settings_changed => true
 		}
 	}.
 
@@ -706,19 +704,9 @@ maybe_operational(StateData=#state{await_up=AwaitUp}) ->
 				[{reply, ReplyTo, ok} || ReplyTo <- AwaitUp]}
 	end.
 
-%% A draining connection is never going to be up again, and no
-%% replacement is spawned for it until it actually goes down, so it
-%% must not keep the pool degraded forever while it finishes serving
-%% its remaining streams. But a pool left with nothing except draining
-%% connections has no capacity at all and must stay degraded, rather
-%% than vacuously appear operational.
 is_degraded(#state{conns=Conns0}) ->
-	Conns = [C || C={_, State} <- maps:to_list(Conns0), not is_draining(State)],
-	(Conns =:= [] andalso Conns0 =/= #{})
-		orelse length(Conns) =/= length([up || {_, State} <- Conns, is_up(State)]).
-
-is_draining(draining) -> true;
-is_draining(_) -> false.
+	Conns = maps:to_list(Conns0),
+	length(Conns) =/= length([up || {_, State} <- Conns, is_up(State)]).
 
 %% HTTP/2 is not up until the server SETTINGS are stored. The map
 %% has no max_concurrent_streams key until then. When the server
@@ -758,31 +746,27 @@ handle_common(info, {gun_notify, ConnPid, settings_changed, Settings}, _,
 			metrics_update_max_streams(Lookup, Settings),
 			maybe_operational(StateData0#state{conns=Conns#{ConnPid => {up, http2, Settings}}});
 		_ ->
-			%% Settings update from a connection that is draining or no
-			%% longer up. Nothing to update; new streams won't go to it.
+			%% Settings update from a connection that is no longer up
+			%% (e.g. down after a GOAWAY). Nothing to update; new
+			%% streams won't go to it.
 			keep_state_and_data
 	end;
 %% The server is going away. The connection keeps serving the streams
-%% it already has but must no longer be routed new ones. No replacement
-%% is spawned here: drain_on_goaway (set in conn_opts/2) makes Gun stop
-%% retrying and skip gun_down for this connection on its own, so once
-%% it actually exits the 'DOWN' handler spawns a replacement the same
-%% way it would for any other dead connection. The pool therefore runs
-%% one connection short for as long as this one takes to drain; size
-%% the pool with that in mind.
+%% it already has but must no longer be routed new ones: mark it down
+%% for pool purposes right away, without waiting for it to actually
+%% close. Its eventual gun_down (if retry is enabled) or exit is still
+%% handled normally, exactly like that of any other connection: Gun's
+%% own retry may bring it back up under the same pid, or, once it
+%% exits, the 'DOWN' handler spawns a replacement.
 handle_common(info, {gun_notify, ConnPid, goaway, _Info}, _,
-		StateData0=#state{lookup=#{active := Active}, conns=Conns}) ->
+		StateData=#state{lookup=#{active := Active}, conns=Conns}) ->
 	case maps:get(ConnPid, Conns) of
 		{up, _, _} ->
 			atomics:sub(Active, 1, 1),
-			StateData = StateData0#state{conns=Conns#{ConnPid => draining}},
-			case is_degraded(StateData) of
-				true -> {next_state, degraded, StateData};
-				false -> {keep_state, StateData}
-			end;
+			{next_state, degraded, StateData#state{conns=Conns#{ConnPid => down}}};
 		_ ->
 			%% Duplicate GOAWAY, or received after the connection was
-			%% already marked as draining/down. Nothing more to do.
+			%% already marked down. Nothing more to do.
 			keep_state_and_data
 	end;
 handle_common(info, {gun_down, ConnPid, Protocol, _Reason, _KilledStreams}, _,
@@ -817,9 +801,6 @@ handle_common(info, {'DOWN', _MRef, process, ConnPid0, Reason}, _, StateData0) -
 		badarg ->
 			{next_state, degraded, StateData};
 		_ ->
-			%% Covers both a connection that was simply up and one that
-			%% was draining after a GOAWAY: either way no replacement
-			%% exists yet, so spawn one now.
 			ConnPid = spawn_conn(Host, Port, Lookup, Opts),
 			{next_state, degraded, StateData#state{conns=Conns#{ConnPid => down}}}
 	end;

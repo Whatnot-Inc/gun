@@ -19,7 +19,6 @@ Connection:
 * link:man:gun:set_owner(3)[gun:set_owner(3)] - Set a new owner for the connection
 * link:man:gun:ping(3)[gun:ping(3)] - Check the health or RTT of the connection
 * link:man:gun:shutdown(3)[gun:shutdown(3)] - Gracefully close the connection
-* link:man:gun:drain(3)[gun:drain(3)] - Stop retrying once the connection goes down
 * link:man:gun:close(3)[gun:close(3)] - Brutally close the connection
 * link:man:gun:info(3)[gun:info(3)] - Obtain information about the connection
 
@@ -237,7 +236,6 @@ HTTP version to use.
 http2_opts() :: #{
     closing_timeout             => timeout(),
     cookie_ignore_informational => boolean(),
-    drain_on_goaway             => boolean(),
     flow                        => pos_integer(),
     keepalive                   => timeout(),
     keepalive_tolerance         => non_neg_integer(),
@@ -284,14 +282,6 @@ cookie_ignore_informational (false)::
 
 Whether cookies received inside informational responses
 (1xx status code) must be ignored.
-
-drain_on_goaway (false)::
-
-Whether Gun should stop retrying and silently exit instead of
-sending a link:man:gun_down(3)[gun_down(3)] message, once this
-connection disconnects after a GOAWAY frame was received from
-the server. This takes effect immediately when the GOAWAY frame
-is received; existing streams keep running normally until then.
 
 flow - see below::
 
@@ -689,7 +679,6 @@ By default no user option is defined.
 
 == Changelog
 
-* *2.9*: The `drain_on_goaway` HTTP/2 option was added.
 * *2.8.1*: The `notify_goaway` HTTP/2 option was added.
 * *2.8*: The `max_header_list_size` HTTP/2 option was added.
 * *2.6*: The `max_headers` HTTP/1.1 option was added.

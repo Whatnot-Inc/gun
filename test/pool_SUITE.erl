@@ -46,7 +46,7 @@ all() ->
 		max_streams_h2_no_wait,
 		goaway_evicts_connection,
 		draining_connection_receives_no_new_streams,
-		draining_connection_does_not_reconnect
+		goaway_connection_reconnects
 	].
 
 init_per_suite(Config) ->
@@ -740,10 +740,11 @@ goaway_evicts_connection(_Config) ->
 	%% Last stream ID 1: the one stream opened above was processed
 	%% (or at least not rejected) and must be left alone.
 	OriginConn1 ! {send_goaway, 1},
-	%% The connection is marked draining but no replacement is spawned:
-	%% the pool is degraded and has no usable connection in the meantime.
+	%% The connection is marked down right away but no replacement is
+	%% spawned: the pool is degraded and has no usable connection in
+	%% the meantime.
 	ok = wait_for_conns(ManagerPid, fun(Conns) ->
-		Conns =:= #{ConnPid1 => draining}
+		Conns =:= #{ConnPid1 => down}
 	end),
 	{degraded, _} = gun_pool:info(ManagerPid),
 	{error, no_connection_available, _} = gun_pool:get("/",
@@ -759,7 +760,7 @@ goaway_evicts_connection(_Config) ->
 	true = ConnPid2 =/= ConnPid1.
 
 draining_connection_receives_no_new_streams(_Config) ->
-	doc("A connection marked draining after a GOAWAY is excluded from "
+	doc("A connection marked down after a GOAWAY is excluded from "
 		"checkout and never receives new streams, even though it still "
 		"has spare capacity and is still open."),
 	{AcceptorPid, Port} = start_goaway_origin(),
@@ -783,11 +784,11 @@ draining_connection_receives_no_new_streams(_Config) ->
 	%% (or at least not rejected) and must be left alone.
 	OriginConn ! {send_goaway, 1},
 	ok = wait_for_conns(ManagerPid, fun(Conns) ->
-		Conns =:= #{ConnPid => draining}
+		Conns =:= #{ConnPid => down}
 	end),
 	%% The connection has plenty of spare capacity (one stream out of
 	%% the server's limit of 100) but is never given out again: every
-	%% checkout fails rather than landing on the draining connection.
+	%% checkout fails rather than landing back on it.
 	true = lists:all(fun(_) ->
 		case gun_pool:get("/",
 				#{<<"host">> => ["localhost:", integer_to_binary(Port)]},
@@ -838,10 +839,12 @@ goaway_origin_conn(Socket) ->
 			ok = gen_tcp:close(Socket)
 	end.
 
-draining_connection_does_not_reconnect(_Config) ->
-	doc("A connection marked draining after a GOAWAY is never "
-		"reconnected by Gun, even with the default retry enabled, "
-		"and is cleanly forgotten once it disconnects."),
+goaway_connection_reconnects(_Config) ->
+	doc("A connection that received a GOAWAY is marked down right away, "
+		"but is otherwise treated like any other connection recovering "
+		"from a disconnect: with the default retry enabled, Gun "
+		"reconnects the same pid and it rejoins the pool once it is "
+		"back up, rather than being permanently retired."),
 	{ok, ListenSocket} = gen_tcp:listen(0, [binary, {active, false}]),
 	{ok, {_, Port}} = inet:sockname(ListenSocket),
 	Parent = self(),
@@ -861,28 +864,26 @@ draining_connection_does_not_reconnect(_Config) ->
 		#{<<"host">> => ["localhost:", integer_to_binary(Port)]},
 		#{scope => Scope}),
 	ok = gen_tcp:send(Socket1, cow_http2:goaway(1, no_error, <<>>)),
-	%% Marked draining right away. No replacement is spawned yet, and
-	%% the pool has no capacity left: it's degraded.
+	%% Marked down right away. No replacement is spawned yet, and the
+	%% pool has no capacity left: it's degraded.
 	ok = wait_for_conns(ManagerPid, fun(Conns) ->
-		Conns =:= #{ConnPid1 => draining}
+		Conns =:= #{ConnPid1 => down}
 	end),
 	{degraded, _} = gun_pool:info(ManagerPid),
 	ok = gen_tcp:close(Socket1),
-	%% ConnPid1 going down spawns exactly one replacement; Gun's own
-	%% retry logic must not also try to reconnect ConnPid1.
-	_Socket2 = raw_accept(AcceptorPid),
-	no_reconnect = receive
-		{AcceptorPid, {accepted, _Socket3}} -> reconnected
-	after 1000 ->
-		no_reconnect
-	end,
-	%% The manager keeps running and eventually forgets about
-	%% ConnPid1, replacing it with the new connection; a crashed
-	%% manager would fail this call outright instead of ever
-	%% satisfying the predicate.
-	ok = wait_for_conns(ManagerPid, fun(Conns) ->
-		(not maps:is_key(ConnPid1, Conns)) andalso map_size(Conns) =:= 1
-	end).
+	%% Gun retries immediately after a disconnect by default: the same
+	%% pid reconnects, no new connection is spawned by the pool.
+	Socket2 = raw_accept(AcceptorPid),
+	ok = raw_h2_handshake(Socket2),
+	gun_pool:await_up(ManagerPid),
+	{operational, #{conns := Conns1}} = gun_pool:info(ManagerPid),
+	#{ConnPid1 := {up, http2, _}} = Conns1,
+	1 = map_size(Conns1),
+	%% The reconnected pid is usable again, exactly like any other
+	%% connection would be.
+	{async, {ConnPid1, _}} = gun_pool:get("/",
+		#{<<"host">> => ["localhost:", integer_to_binary(Port)]},
+		#{scope => Scope}).
 
 raw_accept_loop(Parent, ListenSocket) ->
 	{ok, Socket} = gen_tcp:accept(ListenSocket),
