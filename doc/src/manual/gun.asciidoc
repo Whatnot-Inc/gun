@@ -292,9 +292,6 @@ sending a link:man:gun_down(3)[gun_down(3)] message, once this
 connection disconnects after a GOAWAY frame was received from
 the server. This takes effect immediately when the GOAWAY frame
 is received; existing streams keep running normally until then.
-Equivalent to calling link:man:gun:drain(3)[gun:drain(3)] as soon
-as the GOAWAY is received, without the round trip through the
-owner process.
 
 flow - see below::
 

@@ -968,13 +968,6 @@ goaway(State0=#http2_state{reply_to=ReplyTo, socket=Socket, transport=Transport,
 		_ ->
 			ok
 	end,
-	%% Stop Gun's own retry logic for this connection right here, as
-	%% part of handling the frame, rather than relying on a message
-	%% round trip through the owner: a self-cast is guaranteed to be
-	%% processed before any disconnect event that is still only now
-	%% arriving on the wire, so there is no window for the remote
-	%% closing up soon after its own GOAWAY (as servers commonly do)
-	%% to race ahead of it.
 	_ = case Opts of
 		#{drain_on_goaway := true} ->
 			gun:drain(self());

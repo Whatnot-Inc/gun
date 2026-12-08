@@ -763,9 +763,7 @@ handle_common(info, {gun_notify, ConnPid, settings_changed, Settings}, _,
 %% it already has but must no longer be routed new ones. A replacement
 %% connection is spawned right away so the pool doesn't lose capacity
 %% while this one drains. drain_on_goaway (set in conn_opts/2) makes
-%% Gun stop retrying and skip gun_down for this connection on its own,
-%% atomically as it handles the GOAWAY frame -- no cast back from here
-%% is needed, and none of this handler's timing matters for it.
+%% Gun stop retrying and skip gun_down for this connection on its own.
 handle_common(info, {gun_notify, ConnPid, goaway, _Info}, _,
 		StateData0=#state{host=Host, port=Port, opts=Opts,
 			lookup=Lookup=#{active := Active}, conns=Conns}) ->
