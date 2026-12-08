@@ -239,6 +239,7 @@ http2_opts() :: #{
     flow                        => pos_integer(),
     keepalive                   => timeout(),
     keepalive_tolerance         => non_neg_integer(),
+    notify_goaway               => boolean(),
     notify_settings_changed     => boolean(),
 
     %% HTTP/2 state machine configuration.
@@ -297,6 +298,11 @@ The number of unacknowledged pings in flight that are
 tolerated before the connection is closed. By default
 this mechanism is disabled even if `keepalive` is
 enabled.
+
+notify_goaway (false)::
+
+Whether Gun should send a link:man:gun_notify(3)[gun_notify(3)] message
+to the user when a GOAWAY frame is received from the server.
 
 notify_settings_changed (false)::
 
@@ -673,6 +679,7 @@ By default no user option is defined.
 
 == Changelog
 
+* *2.8.1*: The `notify_goaway` HTTP/2 option was added.
 * *2.8*: The `max_header_list_size` HTTP/2 option was added.
 * *2.6*: The `max_headers` HTTP/1.1 option was added.
 * *2.5*: The `max_headers` HTTP/2 option was added.

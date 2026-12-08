@@ -605,12 +605,9 @@ init({Host, Port, Opts}) ->
 		active => Active
 	}}),
 	Lookup = #{table => Tid, active => Active, pool_key => PoolKey},
-	ConnOpts = conn_opts(Lookup, Opts),
-	Conns = maps:from_list([begin
-		{ok, ConnPid} = gun:open(Host, Port, ConnOpts),
-		_ = monitor(process, ConnPid),
-		{ConnPid, down}
-	end || _ <- lists:seq(1, Size)]),
+	Conns = maps:from_list([
+		{spawn_conn(Host, Port, Lookup, Opts), down}
+	|| _ <- lists:seq(1, Size)]),
 	State = #state{
 		host=Host,
 		port=Port,
@@ -636,9 +633,16 @@ conn_opts(#{table := Tid}, Opts) ->
 			table => Tid
 		}},
 		http2_opts => H2Opts#{
+			notify_goaway => true,
 			notify_settings_changed => true
 		}
 	}.
+
+spawn_conn(Host, Port, Lookup, Opts) ->
+	ConnOpts = conn_opts(Lookup, Opts),
+	{ok, ConnPid} = gun:open(Host, Port, ConnOpts),
+	_ = monitor(process, ConnPid),
+	ConnPid.
 
 %% We use the degraded state as long as at least one connection is degraded.
 %% @todo Probably keep count of connections separately to avoid counting every time.
@@ -737,24 +741,56 @@ handle_common(cast, {unreserve_stream, ConnPid}, _, #state{lookup=#{table := Tid
 	keep_state_and_data;
 handle_common(info, {gun_notify, ConnPid, settings_changed, Settings}, _,
 		StateData0=#state{conns=Conns, lookup=Lookup}) ->
-	%% Assert that the state is correct.
-	{up, http2, _} = maps:get(ConnPid, Conns),
-	metrics_update_max_streams(Lookup, Settings),
-	maybe_operational(StateData0#state{conns=Conns#{ConnPid => {up, http2, Settings}}});
+	case maps:get(ConnPid, Conns) of
+		{up, http2, _} ->
+			metrics_update_max_streams(Lookup, Settings),
+			maybe_operational(StateData0#state{conns=Conns#{ConnPid => {up, http2, Settings}}});
+		_ ->
+			%% Settings update from a connection that is no longer up
+			%% (e.g. down after a GOAWAY). Nothing to update; new
+			%% streams won't go to it.
+			keep_state_and_data
+	end;
+%% The server is going away. The connection keeps serving the streams
+%% it already has but must no longer be routed new ones: mark it down
+%% for pool purposes right away, without waiting for it to actually
+%% close. Its eventual gun_down (if retry is enabled) or exit is still
+%% handled normally, exactly like that of any other connection: Gun's
+%% own retry may bring it back up under the same pid, or, once it
+%% exits, the 'DOWN' handler spawns a replacement.
+handle_common(info, {gun_notify, ConnPid, goaway, _Info}, _,
+		StateData=#state{lookup=#{active := Active}, conns=Conns}) ->
+	case maps:get(ConnPid, Conns) of
+		{up, _, _} ->
+			atomics:sub(Active, 1, 1),
+			{next_state, degraded, StateData#state{conns=Conns#{ConnPid => down}}};
+		_ ->
+			%% Duplicate GOAWAY, or received after the connection was
+			%% already marked down. Nothing more to do.
+			keep_state_and_data
+	end;
 handle_common(info, {gun_down, ConnPid, Protocol, _Reason, _KilledStreams}, _,
 		StateData=#state{lookup=#{active := Active}, conns=Conns}) ->
-	{up, Protocol, _} = maps:get(ConnPid, Conns),
-	atomics:sub(Active, 1, 1),
-	{next_state, degraded, StateData#state{conns=Conns#{ConnPid => down}}};
+	case maps:get(ConnPid, Conns) of
+		{up, Protocol, _} ->
+			atomics:sub(Active, 1, 1),
+			{next_state, degraded, StateData#state{conns=Conns#{ConnPid => down}}};
+		_ ->
+			maybe_operational(StateData)
+	end;
 %% @todo We do not want to reconnect automatically when the pool is dynamic.
 handle_common(info, {'DOWN', _MRef, process, ConnPid0, Reason}, _, StateData0) ->
 	%% gun_down fires before DOWN in normal cases and already decrements active.
 	%% Guard against sudden process death (no gun_down) where the conn is still up.
-	_ = case maps:get(ConnPid0, StateData0#state.conns, undefined) of
-		{up, _, _} ->
+	WasActive = case maps:get(ConnPid0, StateData0#state.conns, undefined) of
+		{up, _, _} -> true;
+		_ -> false
+	end,
+	_ = case WasActive of
+		true ->
 			#state{lookup=#{active := Active}} = StateData0,
 			atomics:sub(Active, 1, 1);
-		_ ->
+		false ->
 			ok
 	end,
 	StateData=#state{host=Host, port=Port, opts=Opts, lookup=Lookup, conns=Conns}
@@ -765,9 +801,7 @@ handle_common(info, {'DOWN', _MRef, process, ConnPid0, Reason}, _, StateData0) -
 		badarg ->
 			{next_state, degraded, StateData};
 		_ ->
-			ConnOpts = conn_opts(Lookup, Opts),
-			{ok, ConnPid} = gun:open(Host, Port, ConnOpts),
-			_ = monitor(process, ConnPid),
+			ConnPid = spawn_conn(Host, Port, Lookup, Opts),
 			{next_state, degraded, StateData#state{conns=Conns#{ConnPid => down}}}
 	end;
 handle_common({call, From}, info, StateName, #state{host=Host, port=Port,
