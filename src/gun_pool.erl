@@ -635,7 +635,8 @@ conn_opts(#{table := Tid}, Opts) ->
 		}},
 		http2_opts => H2Opts#{
 			notify_goaway => true,
-			notify_settings_changed => true
+			notify_settings_changed => true,
+			drain_on_goaway => true
 		}
 	}.
 
@@ -761,7 +762,10 @@ handle_common(info, {gun_notify, ConnPid, settings_changed, Settings}, _,
 %% The server is going away. The connection keeps serving the streams
 %% it already has but must no longer be routed new ones. A replacement
 %% connection is spawned right away so the pool doesn't lose capacity
-%% while this one drains.
+%% while this one drains. drain_on_goaway (set in conn_opts/2) makes
+%% Gun stop retrying and skip gun_down for this connection on its own,
+%% atomically as it handles the GOAWAY frame -- no cast back from here
+%% is needed, and none of this handler's timing matters for it.
 handle_common(info, {gun_notify, ConnPid, goaway, _Info}, _,
 		StateData0=#state{host=Host, port=Port, opts=Opts,
 			lookup=Lookup=#{active := Active}, conns=Conns}) ->
@@ -785,13 +789,7 @@ handle_common(info, {gun_down, ConnPid, Protocol, _Reason, _KilledStreams}, _,
 		{up, Protocol, _} ->
 			atomics:sub(Active, 1, 1),
 			{next_state, degraded, StateData#state{conns=Conns#{ConnPid => down}}};
-		draining ->
-			%% Already evicted, and replaced, when the GOAWAY was received.
-			%% Nothing left to drain: kill it now so Gun's own retry logic
-			%% doesn't reconnect it under the same pid. Its demise doesn't
-			%% affect readiness (is_degraded already ignores draining
-			%% connections), so recompute instead of forcing degraded.
-			_ = gun:close(ConnPid),
+		_ ->
 			maybe_operational(StateData)
 	end;
 %% @todo We do not want to reconnect automatically when the pool is dynamic.

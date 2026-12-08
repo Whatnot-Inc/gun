@@ -45,7 +45,8 @@ all() ->
 		cancel_h1_survives_in_flight_response,
 		max_streams_h2_no_wait,
 		goaway_evicts_connection,
-		draining_connection_receives_no_new_streams
+		draining_connection_receives_no_new_streams,
+		verify_queued_gun_up_crash
 	].
 
 init_per_suite(Config) ->
@@ -839,6 +840,93 @@ goaway_origin_conn(Socket) ->
 		stop ->
 			ok = gen_tcp:close(Socket)
 	end.
+
+%% SCRATCH VERIFICATION TEST -- not meant to stay in the suite.
+%%
+%% Reproduces the claimed crash: a draining connection whose socket is
+%% closed gets auto-reconnected by Gun (default retry) under the same
+%% pid before the manager processes the gun_down for it. If both
+%% messages land in the mailbox before the manager gets to run, the
+%% queued gun_up is handled while the conns map still says `draining`,
+%% and the strict `#{ConnPid := down} = Conns` match in degraded/3
+%% should raise a badmatch.
+verify_queued_gun_up_crash(_Config) ->
+	doc("Verification scratch test for the claimed gun_up/draining crash."),
+	{ok, ListenSocket} = gen_tcp:listen(0, [binary, {active, false}]),
+	{ok, {_, Port}} = inet:sockname(ListenSocket),
+	Parent = self(),
+	AcceptorPid = spawn_link(fun() -> raw_accept_loop(Parent, ListenSocket) end),
+	Scope = ?FUNCTION_NAME,
+	{ok, ManagerPid} = gun_pool:start_pool("localhost", Port, #{
+		%% No retry => 0 here: we want Gun's default auto-reconnect.
+		conn_opts => #{protocols => [http2]},
+		scope => Scope,
+		size => 1
+	}),
+	Socket1 = raw_accept(AcceptorPid),
+	ok = raw_h2_handshake(Socket1),
+	gun_pool:await_up(ManagerPid),
+	{operational, #{conns := Conns0}} = gun_pool:info(ManagerPid),
+	[ConnPid1] = maps:keys(Conns0),
+	{async, {ConnPid1, _}} = gun_pool:get("/",
+		#{<<"host">> => ["localhost:", integer_to_binary(Port)]},
+		#{scope => Scope}),
+	ok = gen_tcp:send(Socket1, cow_http2:goaway(1, no_error, <<>>)),
+	ok = wait_for_conns(ManagerPid, fun(Conns) ->
+		maps:get(ConnPid1, Conns, undefined) =:= draining
+			andalso map_size(Conns) =:= 2
+	end),
+	%% Accept the replacement but withhold SETTINGS: stay degraded.
+	_Socket2 = raw_accept(AcceptorPid),
+	{degraded, _} = gun_pool:info(ManagerPid),
+	%% Suspend the manager so gun_down (or, pre-fix, a stray gun_up from
+	%% an auto-reconnect) would queue up in its mailbox before being
+	%% processed.
+	ok = sys:suspend(ManagerPid),
+	ok = gen_tcp:close(Socket1),
+	%% With gun:drain/1 in effect, Gun must NOT auto-reconnect ConnPid1
+	%% anymore: no third connection should ever show up.
+	NoReconnect = receive
+		{AcceptorPid, {accepted, _Socket3}} -> reconnected
+	after 1000 ->
+		no_reconnect
+	end,
+	MRef = monitor(process, ManagerPid),
+	ok = sys:resume(ManagerPid),
+	Survived = receive
+		{'DOWN', MRef, process, ManagerPid, Reason} ->
+			ct:pal("Manager crashed with reason: ~p", [Reason]),
+			{crashed, Reason}
+	after 2000 ->
+		ct:pal("Manager survived; info: ~p", [gun_pool:info(ManagerPid)]),
+		survived
+	end,
+	no_reconnect = NoReconnect,
+	survived = Survived.
+
+raw_accept_loop(Parent, ListenSocket) ->
+	{ok, Socket} = gen_tcp:accept(ListenSocket),
+	ok = gen_tcp:controlling_process(Socket, Parent),
+	Parent ! {self(), {accepted, Socket}},
+	raw_accept_loop(Parent, ListenSocket).
+
+raw_accept(AcceptorPid) ->
+	receive
+		{AcceptorPid, {accepted, Socket}} -> Socket
+	after 5000 ->
+		error(timeout)
+	end.
+
+raw_h2_handshake(Socket) ->
+	ok = gen_tcp:send(Socket, cow_http2:settings(#{max_concurrent_streams => 100})),
+	Preface = <<"PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n">>,
+	{ok, Preface} = gen_tcp:recv(Socket, byte_size(Preface), 5000),
+	{ok, <<Len:24>>} = gen_tcp:recv(Socket, 3, 5000),
+	{ok, <<4:8, 0:40, _:Len/binary>>} = gen_tcp:recv(Socket, 6 + Len, 5000),
+	{ok, <<4:24, 8:8, 0:40, _:32>>} = gen_tcp:recv(Socket, 13, 5000),
+	ok = gen_tcp:send(Socket, cow_http2:settings_ack()),
+	{ok, <<0:24, 4:8, 1:8, 0:32>>} = gen_tcp:recv(Socket, 9, 5000),
+	ok.
 
 %% Poll until the pool's conns map satisfies Pred, flushing pending
 %% manager messages (e.g. gun_notify goaway, settings_changed) each time.

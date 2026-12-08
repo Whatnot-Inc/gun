@@ -160,6 +160,8 @@ do_check_options([{notify_goaway, B}|Opts]) when is_boolean(B) ->
 	do_check_options(Opts);
 do_check_options([{notify_settings_changed, B}|Opts]) when is_boolean(B) ->
 	do_check_options(Opts);
+do_check_options([{drain_on_goaway, B}|Opts]) when is_boolean(B) ->
+	do_check_options(Opts);
 do_check_options([Opt={Name, _}|Opts]) ->
 	%% We blindly accept all cow_http2_machine options.
 	HTTP2MachineOpts = [
@@ -963,6 +965,19 @@ goaway(State0=#http2_state{reply_to=ReplyTo, socket=Socket, transport=Transport,
 		#{notify_goaway := true} ->
 			gun:reply(ReplyTo, {gun_notify, self(), goaway,
 				#{last_stream_id => LastStreamID, reason => Reason}});
+		_ ->
+			ok
+	end,
+	%% Stop Gun's own retry logic for this connection right here, as
+	%% part of handling the frame, rather than relying on a message
+	%% round trip through the owner: a self-cast is guaranteed to be
+	%% processed before any disconnect event that is still only now
+	%% arriving on the wire, so there is no window for the remote
+	%% closing up soon after its own GOAWAY (as servers commonly do)
+	%% to race ahead of it.
+	_ = case Opts of
+		#{drain_on_goaway := true} ->
+			gun:drain(self());
 		_ ->
 			ok
 	end,
