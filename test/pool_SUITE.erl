@@ -46,7 +46,7 @@ all() ->
 		max_streams_h2_no_wait,
 		goaway_evicts_connection,
 		draining_connection_receives_no_new_streams,
-		verify_queued_gun_up_crash
+		draining_connection_does_not_reconnect
 	].
 
 init_per_suite(Config) ->
@@ -841,24 +841,16 @@ goaway_origin_conn(Socket) ->
 			ok = gen_tcp:close(Socket)
 	end.
 
-%% SCRATCH VERIFICATION TEST -- not meant to stay in the suite.
-%%
-%% Reproduces the claimed crash: a draining connection whose socket is
-%% closed gets auto-reconnected by Gun (default retry) under the same
-%% pid before the manager processes the gun_down for it. If both
-%% messages land in the mailbox before the manager gets to run, the
-%% queued gun_up is handled while the conns map still says `draining`,
-%% and the strict `#{ConnPid := down} = Conns` match in degraded/3
-%% should raise a badmatch.
-verify_queued_gun_up_crash(_Config) ->
-	doc("Verification scratch test for the claimed gun_up/draining crash."),
+draining_connection_does_not_reconnect(_Config) ->
+	doc("A connection marked draining after a GOAWAY is never "
+		"reconnected by Gun, even with the default retry enabled, "
+		"and is cleanly forgotten once it disconnects."),
 	{ok, ListenSocket} = gen_tcp:listen(0, [binary, {active, false}]),
 	{ok, {_, Port}} = inet:sockname(ListenSocket),
 	Parent = self(),
 	AcceptorPid = spawn_link(fun() -> raw_accept_loop(Parent, ListenSocket) end),
 	Scope = ?FUNCTION_NAME,
 	{ok, ManagerPid} = gun_pool:start_pool("localhost", Port, #{
-		%% No retry => 0 here: we want Gun's default auto-reconnect.
 		conn_opts => #{protocols => [http2]},
 		scope => Scope,
 		size => 1
@@ -879,30 +871,20 @@ verify_queued_gun_up_crash(_Config) ->
 	%% Accept the replacement but withhold SETTINGS: stay degraded.
 	_Socket2 = raw_accept(AcceptorPid),
 	{degraded, _} = gun_pool:info(ManagerPid),
-	%% Suspend the manager so gun_down (or, pre-fix, a stray gun_up from
-	%% an auto-reconnect) would queue up in its mailbox before being
-	%% processed.
-	ok = sys:suspend(ManagerPid),
 	ok = gen_tcp:close(Socket1),
-	%% With gun:drain/1 in effect, Gun must NOT auto-reconnect ConnPid1
-	%% anymore: no third connection should ever show up.
-	NoReconnect = receive
+	%% No third connection should ever show up for ConnPid1.
+	no_reconnect = receive
 		{AcceptorPid, {accepted, _Socket3}} -> reconnected
 	after 1000 ->
 		no_reconnect
 	end,
-	MRef = monitor(process, ManagerPid),
-	ok = sys:resume(ManagerPid),
-	Survived = receive
-		{'DOWN', MRef, process, ManagerPid, Reason} ->
-			ct:pal("Manager crashed with reason: ~p", [Reason]),
-			{crashed, Reason}
-	after 2000 ->
-		ct:pal("Manager survived; info: ~p", [gun_pool:info(ManagerPid)]),
-		survived
-	end,
-	no_reconnect = NoReconnect,
-	survived = Survived.
+	%% The manager keeps running and eventually forgets about
+	%% ConnPid1 once it quietly disconnects; a crashed manager would
+	%% fail this call outright instead of ever satisfying the
+	%% predicate.
+	ok = wait_for_conns(ManagerPid, fun(Conns) ->
+		not maps:is_key(ConnPid1, Conns)
+	end).
 
 raw_accept_loop(Parent, ListenSocket) ->
 	{ok, Socket} = gen_tcp:accept(ListenSocket),
