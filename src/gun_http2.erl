@@ -156,6 +156,8 @@ do_check_options([{keepalive, K}|Opts]) when is_integer(K), K > 0 ->
 	do_check_options(Opts);
 do_check_options([{keepalive_tolerance, K}|Opts]) when is_integer(K), K >= 0 ->
 	do_check_options(Opts);
+do_check_options([{notify_goaway, B}|Opts]) when is_boolean(B) ->
+	do_check_options(Opts);
 do_check_options([{notify_settings_changed, B}|Opts]) when is_boolean(B) ->
 	do_check_options(Opts);
 do_check_options([Opt={Name, _}|Opts]) ->
@@ -948,14 +950,22 @@ update_window(State0=#http2_state{socket=Socket, transport=Transport,
 %% We may have to cancel streams even if we receive multiple
 %% GOAWAY frames as the LastStreamID value may be lower than
 %% the one previously received.
-goaway(State0=#http2_state{socket=Socket, transport=Transport, http2_machine=HTTP2Machine,
-		status=Status, streams=Streams0, stream_refs=Refs}, {goaway, LastStreamID, Reason, _}) ->
+goaway(State0=#http2_state{reply_to=ReplyTo, socket=Socket, transport=Transport,
+		http2_machine=HTTP2Machine, opts=Opts, status=Status, streams=Streams0,
+		stream_refs=Refs}, {goaway, LastStreamID, Reason, _}) ->
 	{Streams, RemovedRefs} = goaway_streams(State0, maps:to_list(Streams0), LastStreamID,
 		{goaway, Reason, 'The connection is going away.'}, [], []),
 	State = State0#http2_state{
 		streams=maps:from_list(Streams),
 		stream_refs=maps:without(RemovedRefs, Refs)
 	},
+	_ = case Opts of
+		#{notify_goaway := true} ->
+			gun:reply(ReplyTo, {gun_notify, self(), goaway,
+				#{last_stream_id => LastStreamID, reason => Reason}});
+		_ ->
+			ok
+	end,
 	case Status of
 		connected ->
 			case Transport:send(Socket, cow_http2:goaway(

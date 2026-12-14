@@ -238,6 +238,7 @@
 	flow => pos_integer(),
 	keepalive => timeout(),
 	keepalive_tolerance => non_neg_integer(),
+	notify_goaway => boolean(),
 	notify_settings_changed => boolean(),
 
 	%% Options copied from cow_http2_machine.
@@ -315,6 +316,8 @@
 	| {ws, ws_frame()}
 	| {up, http | http2 | raw | socks}
 	| {notify, settings_changed, map()}
+	| {notify, ping_ack, reference()}
+	| {notify, goaway, map()}
 	| {error, {stream_error | connection_error | down, any()} | timeout}.
 -export_type([await_result/0]).
 
