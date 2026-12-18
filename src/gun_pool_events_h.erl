@@ -55,12 +55,16 @@ domain_lookup_end(Event, State) ->
 connect_start(Event, State) ->
 	propagate(Event, State, ?FUNCTION_NAME).
 
+connect_end(Event=#{protocol := Protocol}, State) ->
+	propagate(Event, State#{protocol => Protocol}, ?FUNCTION_NAME);
 connect_end(Event, State) ->
 	propagate(Event, State, ?FUNCTION_NAME).
 
 tls_handshake_start(Event, State) ->
 	propagate(Event, State, ?FUNCTION_NAME).
 
+tls_handshake_end(Event=#{protocol := Protocol}, State) ->
+	propagate(Event, State#{protocol => Protocol}, ?FUNCTION_NAME);
 tls_handshake_end(Event, State) ->
 	propagate(Event, State, ?FUNCTION_NAME).
 
@@ -140,12 +144,22 @@ ws_send_frame_start(Event, State) ->
 ws_send_frame_end(Event, State) ->
 	propagate(Event, State, ?FUNCTION_NAME).
 
+protocol_changed(Event=#{protocol := Protocol}, State) ->
+	propagate(Event, State#{protocol => Protocol}, ?FUNCTION_NAME);
 protocol_changed(Event, State) ->
 	propagate(Event, State, ?FUNCTION_NAME).
 
 origin_changed(Event, State) ->
 	propagate(Event, State, ?FUNCTION_NAME).
 
+%% HTTP/1.1 can't really cancel a stream: gun_http just stops forwarding
+%% messages while the real response is still on the wire. Releasing the
+%% slot now would let the pool hand this connection to a new request that
+%% then queues behind that stale response. Leave it reserved; the stale
+%% stream's own request_end/response_end releases it once that response
+%% drains. HTTP/2 (real RST_STREAM cancellation) releases immediately.
+cancel(Event, State0=#{protocol := http}) ->
+	propagate(Event, State0, ?FUNCTION_NAME);
 cancel(Event=#{stream_ref := StreamRef}, State0) ->
 	State = case maps:is_key(StreamRef, State0) of
 		true -> release_stream(StreamRef, State0);
