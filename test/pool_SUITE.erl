@@ -43,6 +43,7 @@ all() ->
 		cancel_releases_stream_slot,
 		kill_conn_releases_stream_count,
 		cancel_h1_survives_in_flight_response,
+		cancel_h1_defers_release_until_response_drains,
 		max_streams_h2_no_wait,
 		goaway_evicts_connection,
 		draining_connection_receives_no_new_streams,
@@ -67,7 +68,8 @@ end_per_suite(_) ->
 		metrics_active_and_pending_streams,
 		cancel_releases_stream_slot,
 		kill_conn_releases_stream_count,
-		cancel_h1_survives_in_flight_response
+		cancel_h1_survives_in_flight_response,
+		cancel_h1_defers_release_until_response_drains
 	],
 	_ = [cowboy:stop_listener(Listener) || Listener <- ExtraListeners],
 	ok.
@@ -716,6 +718,40 @@ cancel_h1_survives_in_flight_response(_Config) ->
 	{response, nofin, 200, _} = gun_pool:await(StreamRef),
 	{ok, <<"Hello world!">>} = gun_pool:await_body(StreamRef).
 
+cancel_h1_defers_release_until_response_drains(_Config) ->
+	doc("Confirm cancelling an HTTP/1.1 stream does not release its pool "
+		"slot, since gun:cancel/2 is a no-op once the request has already "
+		"been sent over HTTP/1.1. The slot only frees once the real "
+		"response drains."),
+	ProtoOpts = do_proto_opts(),
+	{ok, _} = cowboy:start_clear(?FUNCTION_NAME, [], ProtoOpts),
+	Port = ranch:get_port(?FUNCTION_NAME),
+	Authority = iolist_to_binary(["localhost:", integer_to_binary(Port)]),
+	Scope = ?FUNCTION_NAME,
+	{ok, ManagerPid} = gun_pool:start_pool("localhost", Port, #{
+		conn_opts => #{protocols => [http]},
+		scope => Scope,
+		size => 1
+	}),
+	gun_pool:await_up(ManagerPid),
+	{async, PoolStreamRef} = gun_pool:get("/delay", #{<<"host">> => Authority},
+		#{scope => Scope}),
+	ok = wait_for_metrics(Authority, Scope, #{streams => 1, full => 1}),
+	ok = gun_pool:cancel(PoolStreamRef),
+	%% The single connection is still draining the cancelled stream's
+	%% response; the slot must stay reserved for a while after cancel, not
+	%% released as if the connection were immediately idle again. Poll
+	%% repeatedly over a window well short of the 3s server-side delay:
+	%% releasing the slot right after cancel would show up as streams
+	%% dropping to 0 almost immediately, long before that response can
+	%% possibly have drained.
+	ok = assert_metrics_for(Authority, Scope, #{streams => 1, full => 1}, 500),
+	%% Once the stale response actually arrives, the slot frees normally.
+	ok = wait_for_metrics(Authority, Scope, #{streams => 0, full => 0}, 200),
+	{async, StreamRef} = gun_pool:get("/", #{<<"host">> => Authority}, #{scope => Scope}),
+	{response, nofin, 200, _} = gun_pool:await(StreamRef),
+	{ok, <<"Hello world!">>} = gun_pool:await_body(StreamRef).
+
 goaway_evicts_connection(_Config) ->
 	doc("A GOAWAY from the server evicts the connection from the pool "
 		"but no replacement connection is spawned until the evicted "
@@ -943,4 +979,25 @@ wait_for_metrics(Authority, Scope, Expected, N) ->
 		false ->
 			timer:sleep(20),
 			wait_for_metrics(Authority, Scope, Expected, N - 1)
+	end.
+
+%% Poll for DurationMs confirming metrics match Expected every time, failing
+%% fast the moment they don't (unlike wait_for_metrics, which polls for an
+%% eventual match and tolerates mismatches along the way).
+assert_metrics_for(Authority, Scope, Expected, DurationMs) ->
+	Deadline = erlang:monotonic_time(millisecond) + DurationMs,
+	assert_metrics_until(Authority, Scope, Expected, Deadline).
+
+assert_metrics_until(Authority, Scope, Expected, Deadline) ->
+	gun_pool:info(Authority, Scope),
+	Actual = gun_pool:metrics(Authority, Scope),
+	Match = is_map(Actual) andalso maps:fold(
+		fun(K, V, Acc) -> Acc andalso maps:get(K, Actual, undefined) =:= V end,
+		true, Expected),
+	case {Match, erlang:monotonic_time(millisecond) >= Deadline} of
+		{false, _} -> {error, {mismatch, Expected, Actual}};
+		{true, true} -> ok;
+		{true, false} ->
+			timer:sleep(20),
+			assert_metrics_until(Authority, Scope, Expected, Deadline)
 	end.

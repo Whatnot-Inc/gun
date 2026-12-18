@@ -55,12 +55,16 @@ domain_lookup_end(Event, State) ->
 connect_start(Event, State) ->
 	propagate(Event, State, ?FUNCTION_NAME).
 
+connect_end(Event=#{protocol := Protocol}, State) ->
+	propagate(Event, State#{protocol => Protocol}, ?FUNCTION_NAME);
 connect_end(Event, State) ->
 	propagate(Event, State, ?FUNCTION_NAME).
 
 tls_handshake_start(Event, State) ->
 	propagate(Event, State, ?FUNCTION_NAME).
 
+tls_handshake_end(Event=#{protocol := Protocol}, State) ->
+	propagate(Event, State#{protocol => Protocol}, ?FUNCTION_NAME);
 tls_handshake_end(Event, State) ->
 	propagate(Event, State, ?FUNCTION_NAME).
 
@@ -140,12 +144,27 @@ ws_send_frame_start(Event, State) ->
 ws_send_frame_end(Event, State) ->
 	propagate(Event, State, ?FUNCTION_NAME).
 
+protocol_changed(Event=#{protocol := Protocol}, State) ->
+	propagate(Event, State#{protocol => Protocol}, ?FUNCTION_NAME);
 protocol_changed(Event, State) ->
 	propagate(Event, State, ?FUNCTION_NAME).
 
 origin_changed(Event, State) ->
 	propagate(Event, State, ?FUNCTION_NAME).
 
+%% HTTP/1.1 has no real stream-level cancellation: gun_http can only stop
+%% forwarding messages to the caller, while the full response is still
+%% coming down the wire and must be read before the connection can safely
+%% serve another request. Releasing the slot immediately here would let
+%% the pool hand this same connection to a new request, which then gets
+%% silently queued behind the still-pending stale response until it
+%% finally drains. Leave the slot reserved; the ordinary request_end or
+%% response_end for the stale stream (which still fires once that
+%% response arrives, since gun_http keeps the cancelled stream queued)
+%% releases it at the right time. Protocols with real stream-level
+%% cancellation (HTTP/2's RST_STREAM) keep releasing immediately.
+cancel(Event, State0=#{protocol := http}) ->
+	propagate(Event, State0, ?FUNCTION_NAME);
 cancel(Event=#{stream_ref := StreamRef}, State0) ->
 	State = case maps:is_key(StreamRef, State0) of
 		true -> release_stream(StreamRef, State0);
