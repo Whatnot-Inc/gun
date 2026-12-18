@@ -152,17 +152,12 @@ protocol_changed(Event, State) ->
 origin_changed(Event, State) ->
 	propagate(Event, State, ?FUNCTION_NAME).
 
-%% HTTP/1.1 has no real stream-level cancellation: gun_http can only stop
-%% forwarding messages to the caller, while the full response is still
-%% coming down the wire and must be read before the connection can safely
-%% serve another request. Releasing the slot immediately here would let
-%% the pool hand this same connection to a new request, which then gets
-%% silently queued behind the still-pending stale response until it
-%% finally drains. Leave the slot reserved; the ordinary request_end or
-%% response_end for the stale stream (which still fires once that
-%% response arrives, since gun_http keeps the cancelled stream queued)
-%% releases it at the right time. Protocols with real stream-level
-%% cancellation (HTTP/2's RST_STREAM) keep releasing immediately.
+%% HTTP/1.1 can't really cancel a stream: gun_http just stops forwarding
+%% messages while the real response is still on the wire. Releasing the
+%% slot now would let the pool hand this connection to a new request that
+%% then queues behind that stale response. Leave it reserved; the stale
+%% stream's own request_end/response_end releases it once that response
+%% drains. HTTP/2 (real RST_STREAM cancellation) still releases immediately.
 cancel(Event, State0=#{protocol := http}) ->
 	propagate(Event, State0, ?FUNCTION_NAME);
 cancel(Event=#{stream_ref := StreamRef}, State0) ->
