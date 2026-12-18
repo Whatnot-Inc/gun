@@ -720,9 +720,7 @@ cancel_h1_survives_in_flight_response(_Config) ->
 
 cancel_h1_defers_release_until_response_drains(_Config) ->
 	doc("Confirm cancelling an HTTP/1.1 stream does not release its pool "
-		"slot, since gun:cancel/2 is a no-op once the request has already "
-		"been sent over HTTP/1.1. The slot only frees once the real "
-		"response drains."),
+		"slot, since gun:cancel/2 is a no-op for HTTP/1.1"),
 	ProtoOpts = do_proto_opts(),
 	{ok, _} = cowboy:start_clear(?FUNCTION_NAME, [], ProtoOpts),
 	Port = ranch:get_port(?FUNCTION_NAME),

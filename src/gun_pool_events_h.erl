@@ -157,7 +157,7 @@ origin_changed(Event, State) ->
 %% slot now would let the pool hand this connection to a new request that
 %% then queues behind that stale response. Leave it reserved; the stale
 %% stream's own request_end/response_end releases it once that response
-%% drains. HTTP/2 (real RST_STREAM cancellation) still releases immediately.
+%% drains. HTTP/2 (real RST_STREAM cancellation) releases immediately.
 cancel(Event, State0=#{protocol := http}) ->
 	propagate(Event, State0, ?FUNCTION_NAME);
 cancel(Event=#{stream_ref := StreamRef}, State0) ->
